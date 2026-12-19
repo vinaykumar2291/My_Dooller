@@ -1,0 +1,26 @@
+# AIOverLay Backend Dependencies
+# FastAPI for Python backend services
+fastapi>=0.104.1
+uvicorn[standard]>=0.27.0
+
+# AI integrations
+openai>=1.30.0
+google-generativeai>=0.3.2
+anthropic>=0.21.0
+
+# Speech and audio
+openai-whisper>=20231001  # or use faster-whisper
+pydub>=0.25.1  # for audio processing
+
+# Note: PDF processing handled by frontend pdf-parse module
+# No pdfplumber needed - frontend handles PDF text extraction
+
+# Database
+sqlite>=3.43.0  # built-in, no pip install needed
+
+# Electron integration (if needed)
+python-dotenv>=1.0.0
+
+# Utilities
+pyyaml>=6.0.1
+pydantic>=2.7.0

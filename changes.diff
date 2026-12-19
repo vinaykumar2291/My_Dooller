@@ -1,0 +1,514 @@
+--- a/main.py
++++ b/main.py
+@@ -35,15 +35,16 @@
+ from settings import AppSettings, SettingsDialog, SettingsManager
+ 
+ SINGLE_INSTANCE_SERVER = "AIAnswerOverlaySingleInstance"
+-EXIT_HOTKEY = "alt+7"
+ CODE_HOTKEY = "alt+2"
+ PAGE_HOTKEY = "alt+s"
+ CLEAR_PAGES_HOTKEY = "alt+c"
+ PASTE_HOTKEY = "alt+p"
+ FIX_HOTKEY = "alt+e"
+-HIDE_HOTKEY = "alt+h"
+-DIM_HOTKEY = "alt+b"
+ MAX_CODE_PAGES = 8
++# A request thread that has not returned after this long is abandoned (its late result is
++# ignored) so the busy flag can never block every shortcut. Longer than the slowest configured
++# network timeout (90 s x 2 attempts for coding questions, 180 s for local Ollama).
++REQUEST_HARD_TIMEOUT_SECONDS = 200.0
+ CODE_CAPTURE_WIDTH = 1600
+ CODE_CAPTURE_QUALITY = 85
+ 
+@@ -286,14 +287,11 @@
+ 
+     _hotkey_triggered = pyqtSignal()
+     _escape_triggered = pyqtSignal()
+-    _exit_triggered = pyqtSignal()
+     _code_triggered = pyqtSignal()
+     _page_triggered = pyqtSignal()
+     _clear_pages_triggered = pyqtSignal()
+     _paste_triggered = pyqtSignal()
+     _fix_triggered = pyqtSignal()
+-    _hide_triggered = pyqtSignal()
+-    _dim_triggered = pyqtSignal()
+ 
+     def __init__(
+         self,
+@@ -311,10 +309,10 @@
+         # thread has really finished. (Overwriting a single "current worker" attribute let Python
+         # free a worker that a thread was still running, which crashes Qt.)
+         self._jobs: dict[QThread, QObject] = {}
++        self._abandoned: set[QObject] = set()  # workers whose result must be ignored (timed out)
+         self._last_heartbeat = time.monotonic()
+         self._last_hook_refresh = time.monotonic()
+         self._esc_hook: object | None = None
+-        self._exit_hook: object | None = None
+         self._extra_hooks: list[object] = []
+         self._pages: list[str] = []
+         self._last_code = ""
+@@ -359,14 +357,11 @@
+ 
+         self._hotkey_triggered.connect(self.trigger_capture)
+         self._escape_triggered.connect(self._handle_escape)
+-        self._exit_triggered.connect(self.shutdown)
+         self._code_triggered.connect(self.trigger_solve_code)
+         self._page_triggered.connect(self.trigger_add_page)
+         self._clear_pages_triggered.connect(self._clear_pages_from_hotkey)
+         self._paste_triggered.connect(self.paste_last_code)
+         self._fix_triggered.connect(self.trigger_fix_error)
+-        self._hide_triggered.connect(self._overlay.toggle_hidden)
+-        self._dim_triggered.connect(self._overlay.toggle_dim)
+ 
+         self._setup_tray()
+ 
+@@ -441,7 +436,7 @@
+         """True when Ctrl is held but the hotkey has no Ctrl in it.
+ 
+         On layouts with an AltGr key, AltGr is reported as Ctrl+Alt, so typing a character such
+-        as AltGr+7 would otherwise fire Alt+7 (quit) or Alt+1 (capture) by accident.
++        as AltGr+<digit> would otherwise fire an Alt+<digit> shortcut such as capture by accident.
+         """
+         try:
+             return "ctrl" not in combo.lower() and keyboard.is_pressed("ctrl")
+@@ -471,30 +466,42 @@
+ 
+         return callback
+ 
++    def _hotkey_for(self, action: str, default: str) -> str:
++        """Shortcut for an action: the value saved in Settings, else the built-in default."""
++        configured = getattr(self._settings, "hotkeys", {}).get(action)
++        return configured or default
++
++    def _add_hook(self, combo: str, callback) -> object | None:
++        """Register one global hotkey. A failure is logged and skipped so that one bad shortcut
++        can never stop the app from starting or leave the other shortcuts unregistered."""
++        try:
++            return keyboard.add_hotkey(combo, callback)
++        except Exception:
++            log_unexpected(*sys.exc_info())
++            return None
++
+     def _install_hooks(self) -> None:
+         """Register every global hotkey except the main capture key (owned by the manager)."""
+-        self._esc_hook = keyboard.add_hotkey("esc", self._make_hook(self._escape_triggered, "esc", False))
+-        self._exit_hook = keyboard.add_hotkey(EXIT_HOTKEY, self._make_hook(self._exit_triggered, EXIT_HOTKEY, False))
+-        for combo, signal in (
+-            (CODE_HOTKEY, self._code_triggered),
+-            (PAGE_HOTKEY, self._page_triggered),
+-            (CLEAR_PAGES_HOTKEY, self._clear_pages_triggered),
+-            (PASTE_HOTKEY, self._paste_triggered),
+-            (FIX_HOTKEY, self._fix_triggered),
+-            (self._settings.hotkeys.get("hide", HIDE_HOTKEY), self._hide_triggered),
+-            (self._settings.hotkeys.get("dim", DIM_HOTKEY), self._dim_triggered),
++        self._esc_hook = self._add_hook("esc", self._make_hook(self._escape_triggered, "esc", False))
++        for action, default, signal in (
++            ("code", CODE_HOTKEY, self._code_triggered),
++            ("save_page", PAGE_HOTKEY, self._page_triggered),
++            ("clear_pages", CLEAR_PAGES_HOTKEY, self._clear_pages_triggered),
++            ("paste", PASTE_HOTKEY, self._paste_triggered),
++            ("fix_error", FIX_HOTKEY, self._fix_triggered),
+         ):
+-            self._extra_hooks.append(keyboard.add_hotkey(combo, self._make_hook(signal, combo, True)))
++            combo = self._hotkey_for(action, default)
++            hook = self._add_hook(combo, self._make_hook(signal, combo, True))
++            if hook is not None:
++                self._extra_hooks.append(hook)
+ 
+     def _remove_hooks(self) -> None:
+-        for hook_attr in ("_esc_hook", "_exit_hook"):
+-            hook_id = getattr(self, hook_attr)
+-            if hook_id is not None:
+-                try:
+-                    keyboard.remove_hotkey(hook_id)
+-                except (KeyError, ValueError):
+-                    pass
+-                setattr(self, hook_attr, None)
++        if self._esc_hook is not None:
++            try:
++                keyboard.remove_hotkey(self._esc_hook)
++            except (KeyError, ValueError):
++                pass
++            self._esc_hook = None
+         for hook_id in self._extra_hooks:
+             try:
+                 keyboard.remove_hotkey(hook_id)
+@@ -526,13 +533,40 @@
+     def _recover_stuck_request(self, now: float) -> None:
+         """Self-heal: "busy" with no request thread running for 15 s means a step failed without
+         releasing the flag (which would silently disable every shortcut until restart)."""
+-        if self._in_flight and not self.has_running_jobs() and now - self._in_flight_since > 15.0:
++        if not self._in_flight:
++            return
++        waited = now - self._in_flight_since
++        if not self.has_running_jobs():
++            if waited > 15.0:
++                self._log_watchdog("request flag stuck with no running request; released by watchdog")
++                self._in_flight = False
++                self._overlay.show_error("The last request did not finish. You can try again.")
++        elif waited > REQUEST_HARD_TIMEOUT_SECONDS:
++            # The network call is hung (the SDK timeout did not fire). Abandon it: its thread keeps
++            # running until Python gets the socket back, but its late result will be ignored.
++            self._abandon_running_jobs()
++            self._log_watchdog(f"request still running after {waited:.0f}s; abandoned by watchdog")
++            self._in_flight = False
++            self._overlay.show_error("The request took too long and was cancelled. You can try again.")
++
++    @staticmethod
++    def _log_watchdog(message: str) -> None:
++        try:
++            raise RuntimeError(message)
++        except RuntimeError:
++            log_unexpected(*sys.exc_info())
++
++    def _abandon_running_jobs(self) -> None:
++        for thread, worker in list(self._jobs.items()):
+             try:
+-                raise RuntimeError("request flag stuck with no running request; released by watchdog")
++                if thread.isRunning():
++                    self._abandoned.add(worker)
+             except RuntimeError:
+-                log_unexpected(*sys.exc_info())
+-            self._in_flight = False
+-            self._overlay.show_error("The last request did not finish. You can try again.")
++                self._jobs.pop(thread, None)
++
++    def _is_stale_result(self) -> bool:
++        """True when the signal being handled comes from a request that was already abandoned."""
++        return self.sender() in self._abandoned
+ 
+     @pyqtSlot()
+     def shutdown(self) -> None:
+@@ -576,7 +610,6 @@
+         self._last_code = ""
+         self._in_flight = False
+         self._guard_was_blocked = True
+-        self._overlay.clear_stealth()
+         self._overlay.show_status(reason, title="Assistance disabled", persist=True)
+ 
+     @pyqtSlot()
+@@ -639,6 +672,8 @@
+ 
+     @pyqtSlot(dict)
+     def _on_analysis_finished(self, result: dict) -> None:
++        if self._is_stale_result():
++            return
+         self._in_flight = False
+         if self._result_blocked():
+             return
+@@ -656,6 +691,8 @@
+ 
+     @pyqtSlot(str)
+     def _on_analysis_failed(self, error_message: str) -> None:
++        if self._is_stale_result():
++            return
+         self._in_flight = False
+         lower = error_message.lower()
+         needs_settings = "api key" in lower or "quota" in lower or "settings" in lower
+@@ -688,6 +725,7 @@
+         thread = self.sender()
+         worker = self._jobs.pop(thread, None)
+         if worker is not None:
++            self._abandoned.discard(worker)
+             worker.deleteLater()
+         if thread is not None:
+             thread.deleteLater()
+@@ -806,6 +844,8 @@
+ 
+     @pyqtSlot(dict)
+     def _on_code_finished(self, result: dict) -> None:
++        if self._is_stale_result():
++            return
+         self._in_flight = False
+         if self._result_blocked():
+             return
+@@ -869,6 +909,8 @@
+ 
+     @pyqtSlot(dict)
+     def _on_fix_finished(self, result: dict) -> None:
++        if self._is_stale_result():
++            return
+         self._in_flight = False
+         if self._result_blocked():
+             return
+@@ -990,6 +1032,8 @@
+ 
+     @pyqtSlot(str, str)
+     def _on_chat_finished(self, prompt: str, reply: str) -> None:
++        if self._is_stale_result():
++            return
+         self._in_flight = False
+         if self._result_blocked():
+             return
+@@ -1061,7 +1105,10 @@
+                 updated.hotkey = previous_hotkey
+                 self._settings_manager.save(updated)
+ 
++        hotkeys_changed = updated.hotkeys != self._settings.hotkeys
+         self._settings = updated
++        if hotkeys_changed:
++            self._refresh_hooks()
+         self._overlay.set_auto_hide_seconds(updated.auto_hide_seconds)
+         self._overlay.set_show_explanation(updated.show_explanation)
+         self._overlay.set_provider_model(
+--- a/overlay.py
++++ b/overlay.py
+@@ -34,7 +34,6 @@
+ DEFAULT_AUTO_HIDE_SECONDS = 15
+ NORMAL_SIZE = (410, 520)
+ CODE_SIZE = (680, 660)
+-DIM_OPACITY = 0.1  # Alt+B toggles between this (10%) and 1.0 (100% brightness)
+ MIN_SIZE = (300, 260)  # smallest size the card can be dragged to
+ RESIZE_ZONE = 16       # px from the window edge where dragging resizes (10 shadow + 6 card)
+ CORNER_ZONE = 24       # px along each edge that counts as a corner
+@@ -116,8 +115,6 @@
+         self._provider = provider
+         self._model = model
+         self._has_api_key = has_api_key
+-        self._stealth_hidden = False  # True after Alt+H: stay hidden until Alt+H again
+-        self._dimmed = False          # True after Alt+B: window at DIM_OPACITY
+         self._code_mode = False
+         self._normal_size = NORMAL_SIZE   # remembered by the user's resizing, per mode
+         self._code_size = CODE_SIZE
+@@ -311,7 +308,7 @@
+         self._title_label.setStyleSheet("font-size: 13px; font-weight: 700; color: #F8FAFC;")
+         title_col.addWidget(self._title_label)
+ 
+-        self._subtitle_label = QLabel("Local AI (No API Key) • Alt+1 Capture • Alt+7 Exit", self._card)
++        self._subtitle_label = QLabel("Local AI (No API Key) • Alt+1 Capture", self._card)
+         self._subtitle_label.setStyleSheet("font-size: 11px; color: #94A3B8;")
+         title_col.addWidget(self._subtitle_label)
+         header_row.addLayout(title_col, 1)
+@@ -393,7 +390,7 @@
+ 
+         # Answer / Error / Chat display
+         self._answer_label = QLabel(
+-            "Alt+1: solve MCQ  •  Alt+2: solve coding question\nAlt+S: save page  •  Alt+C: clear pages\nAlt+E: fix error  •  Alt+P: paste\nAlt+H: hide/show  •  Alt+B: dim\nOr type a question below.",
++            "Alt+1: solve MCQ  •  Alt+2: solve coding question\nAlt+S: save page  •  Alt+C: clear pages\nAlt+E: fix error  •  Alt+P: paste\nOr type a question below.",
+             self._body_widget,
+         )
+         self._answer_label.setWordWrap(True)
+@@ -514,7 +511,7 @@
+ 
+         short_name = cfg.label.split(" (")[0]
+         self._subtitle_label.setText(
+-            f"{short_name} • Alt+1 MCQ • Alt+2 Code • Alt+E Fix • Alt+7 Exit"
++            f"{short_name} • Alt+1 MCQ • Alt+2 Code • Alt+E Fix"
+         )
+ 
+         if cfg.requires_key and not has_api_key:
+@@ -526,7 +523,6 @@
+ 
+     def show_panel(self) -> None:
+         """Open the floating overlay interactively without auto-hiding."""
+-        self._stealth_hidden = False
+         self._auto_hide_timer.stop()
+         self._present(activate=True)
+         self._ask_input.setFocus()
+@@ -660,7 +656,7 @@
+     def show_status(self, message: str, title: str = "Status", persist: bool = False) -> None:
+         """Show a short informational message (e.g. 'Page 2 saved').
+ 
+-        With persist=True the message stays until the user closes it (x button, Esc, Alt+H).
++        With persist=True the message stays until the user closes it (x button or Esc).
+         """
+         self._set_code_mode(False)
+         self._spinner.stop()
+@@ -739,40 +735,7 @@
+             self.hide()
+             self.closed.emit()
+ 
+-    @property
+-    def is_stealth_hidden(self) -> bool:
+-        return self._stealth_hidden
+-
+-    @property
+-    def is_dimmed(self) -> bool:
+-        return self._dimmed
+-
+-    def toggle_hidden(self) -> None:
+-        """Alt+H: hide the overlay; press again to show it (content is kept).
+-
+-        While hidden, new answers/loading/errors update the card silently instead of
+-        popping it back up, so the overlay stays hidden until Alt+H is pressed again.
+-        """
+-        self._auto_hide_timer.stop()
+-        if self.isVisible():
+-            self._stealth_hidden = True
+-            self.hide()
+-        else:
+-            self._stealth_hidden = False
+-            self._present(activate=False)
+-
+-    def clear_stealth(self) -> None:
+-        """Leave the Alt+H hidden state so the next message can be shown."""
+-        self._stealth_hidden = False
+-
+-    def toggle_dim(self) -> None:
+-        """Alt+B: toggle overlay brightness between DIM_OPACITY (10%) and 100%."""
+-        self._dimmed = not self._dimmed
+-        self.setWindowOpacity(DIM_OPACITY if self._dimmed else 1.0)
+-
+     def _present(self, activate: bool = False) -> None:
+-        if self._stealth_hidden:
+-            return
+         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, not activate)
+         self._position_on_screen()
+         self.show()
+@@ -845,7 +808,6 @@
+         self._answer_label.setText(
+             "Alt+1: solve MCQ  •  Alt+2: solve coding question\n"
+             "Alt+S: save page  •  Alt+C: clear pages\nAlt+E: fix error  •  Alt+P: paste\n"
+-            "Alt+H: hide/show  •  Alt+B: dim\n"
+             "Or type a question below."
+         )
+         self._answer_label.show()
+--- a/settings.py
++++ b/settings.py
+@@ -5,7 +5,10 @@
+ import json
+ import os
+ import sys
+-import winreg
++try:
++    import winreg
++except ImportError:  # non-Windows (tests / tooling); startup-registration is Windows only
++    winreg = None  # type: ignore[assignment]
+ from dataclasses import asdict, dataclass, field
+ from pathlib import Path
+ from typing import Any
+@@ -50,9 +53,6 @@
+     "clear_pages": "alt+c",
+     "fix_error": "alt+e",
+     "paste": "alt+p",
+-    "hide": "alt+h",
+-    "dim": "alt+b",
+-    "exit": "alt+7",
+ }
+ HOTKEY_ACTION_LABELS: dict[str, str] = {
+     "mcq": "Solve MCQ",
+@@ -61,9 +61,6 @@
+     "clear_pages": "Clear saved pages",
+     "fix_error": "Fix error",
+     "paste": "Paste last result",
+-    "hide": "Hide / show overlay",
+-    "dim": "Dim overlay (10% / 100%)",
+-    "exit": "Exit application",
+ }
+ PRACTICE_DIFFICULTIES: tuple[str, ...] = ("Easy", "Medium", "Hard")
+ 
+@@ -150,6 +147,8 @@
+ 
+ def is_start_with_windows_enabled() -> bool:
+     """Return True if the HKCU Run entry for AI Answer Overlay exists."""
++    if winreg is None:
++        return False
+     try:
+         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_REG_PATH, 0, winreg.KEY_READ) as key:
+             winreg.QueryValueEx(key, APP_NAME)
+@@ -162,6 +161,8 @@
+ 
+ def set_start_with_windows(enabled: bool, main_script: Path | None = None) -> None:
+     """Enable or disable launching AI Answer Overlay on Windows sign-in."""
++    if winreg is None:
++        raise OSError("Start with Windows is only available on Windows.")
+     with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_REG_PATH, 0, winreg.KEY_SET_VALUE) as key:
+         if enabled:
+             winreg.SetValueEx(key, APP_NAME, 0, winreg.REG_SZ, build_startup_command(main_script))
+--- a/hotkey.py
++++ b/hotkey.py
+@@ -63,7 +63,12 @@
+         with self._lock:
+             self._started = True
+             if not self._paused and self._hook_id is None:
+-                self._register_locked(self._hotkey)
++                try:
++                    self._register_locked(self._hotkey)
++                except Exception:
++                    # Do not abort app start-up; refresh() (run by the heartbeat) retries.
++                    self._hook_id = None
++                    logging.getLogger(__name__).exception("could not register hotkey %s", self._hotkey)
+ 
+     def stop(self) -> None:
+         """Stop listening and remove any registered global hotkey hook."""
+@@ -110,7 +115,11 @@
+                     self._register_locked(normalized)
+             except Exception as exc:
+                 if was_hooked:
+-                    self._register_locked(previous)
++                    try:
++                        self._register_locked(previous)
++                    except Exception:
++                        self._hook_id = None
++                        logging.getLogger(__name__).exception("could not restore hotkey %s", previous)
+                 raise ValueError(f"Could not bind hotkey '{normalized}': {exc}") from exc
+ 
+             self._hotkey = normalized
+--- a/capture.py
++++ b/capture.py
+@@ -29,6 +29,15 @@
+     """Raised when capturing the primary monitor fails."""
+ 
+ 
++def _open_mss():
++    """Return an mss screen-grabber context manager on every mss version allowed by requirements.
++
++    mss >= 10 exposes the class ``mss.MSS``; mss 9.x only has the factory ``mss.mss()``.
++    """
++    factory = getattr(mss, "MSS", None) or getattr(mss, "mss")
++    return factory()
++
++
+ def enable_dpi_awareness() -> bool:
+     """Make this process per-monitor DPI aware (Windows 10/11) so captures use physical pixels.
+ 
+@@ -153,7 +162,7 @@
+     enable_dpi_awareness()
+     try:
+         # Create a fresh MSS instance per call so worker threads stay safe on Windows.
+-        with mss.MSS() as sct:
++        with _open_mss() as sct:
+             point = get_reference_point() if monitor == "active" else None
+             target = pick_monitor(list(sct.monitors), point)
+             raw = sct.grab(target)
+--- a/README.md
++++ b/README.md
+@@ -4,12 +4,12 @@
+ 
+ ## Features
+ 
+-- **System Tray App**: Runs quietly in the background with `Settings`, `Test Capture`, `Pause` / `Resume`, and `Quit` (left-click or right-click the **AI** tray icon).
+-- **Global Hotkey**: `Alt+1` (configurable in Settings) works even when another application is focused.
++- **System Tray App**: Runs quietly in the background with `Settings`, `Test Capture`, `Pause` / `Resume`, and `Quit` (left-click or right-click the **AI** tray icon; **Quit** is here).
++- **Global Hotkey**: `Alt+1` (configurable in Settings, as are all other shortcuts) works even when another application is focused.
+ - **Clean Screen Capture**: Hides the overlay for `200` ms before capturing, then captures the monitor that holds the window you are working in (falls back to the primary monitor). Per-monitor DPI awareness gives true-pixel captures at any Windows display scaling (100%–300%); images are resized to max `1600` px width, lightly contrast-stretched and sharpened so small fonts and code stay readable, and compressed as JPEG quality `85`.
+ - **Dark Floating Gemini Interface**: Frameless, always-on-top translucent dark card with green accents featuring live **Provider / Model** dropdowns (`Google Gemini`, `OpenAI`, `Groq`, `OpenRouter`, `Ollama`), an **Ask AI...** chat box, `+ Clear`, `Capture (Alt+1)`, `Copy`, gear **Settings** button, loading spinner, draggable positioning, configurable auto-hide (`15` s default for captures), and `Esc` dismissal.
+-- **Hide / Dim Hotkeys**: **`Alt+H`** hides the overlay (it stays hidden even when new answers arrive); press `Alt+H` again to show it with its content. **`Alt+B`** dims the overlay to 10% brightness; press `Alt+B` again to return to 100%. **Resizable overlay**: drag any edge or corner of the card to resize it (the size is remembered separately for the normal and code views until you quit). Both are listed in Settings.
+-- **Quick Exit Hotkey**: Press **`Alt+7`** anywhere to close/quit the app completely.
++- **Resizable overlay**: drag any edge or corner of the card to resize it (the size is remembered separately for the normal and code views until you quit).
++- **Always visible, never hidden**: the overlay is an ordinary on-screen window. It is **not** excluded from screen recording, screen sharing or screenshots, it has no hide-until-toggled or dim mode, and it has no panic/quit shortcut. It is only hidden for a fraction of a second while a screenshot is being taken (so it does not photograph itself) and when you dismiss it with `Esc` or the x button. Quit from the tray icon menu (**Quit**).
+ - **No-API-Key Mode (Ollama Local) + Cloud Options**: Defaults to **Ollama (Local — No API Key)** with `gemma3:4b` (no API key required once Ollama is installed locally). Also supports **Google Gemini (Free Tier)**, **OpenAI**, **Groq (Free Tier)**, and **OpenRouter** with API keys stored securely via `keyring`.
+ 
+ ## Question Types
+@@ -39,8 +39,8 @@
+ 
+ - **Requests can no longer crash the app**: each running AI request keeps its thread and worker alive until the thread has really finished, and quitting waits for every running request (if one is stuck on the network the app exits cleanly instead of aborting).
+ - **Shortcuts survive sleep, lock and slow moments**: Windows silently drops low-level keyboard hooks in those cases. The app now detects a sleep/lock (and refreshes every 5 minutes) and re-registers all hotkeys.
+-- **No accidental shortcuts from AltGr**: on keyboard layouts where AltGr is reported as Ctrl+Alt, typing a character such as AltGr+7 no longer fires Alt+7 (quit) or Alt+1 (capture).
+-- **Hotkey errors cannot kill the hook thread**, and errors are written to `%APPDATA%\\AIAnswerOverlay\\error.log` even in the windowed exe, which has no console. Native crashes are written to `%APPDATA%\\AIAnswerOverlay\\fatal.log`. The exam-detection log is `%LOCALAPPDATA%\\AIAnswerOverlay\\assessment_guard.log`. A request that never finishes is released automatically after 15 seconds (and logged), so a single failure can never leave the shortcuts dead.
++- **No accidental shortcuts from AltGr**: on keyboard layouts where AltGr is reported as Ctrl+Alt, typing an AltGr character no longer fires an Alt+<digit> shortcut such as Alt+1 (capture).
++- **Hotkey errors cannot kill the hook thread**, and errors are written to `%APPDATA%\\AIAnswerOverlay\\error.log` even in the windowed exe, which has no console. Native crashes are written to `%APPDATA%\\AIAnswerOverlay\\fatal.log`. The exam-detection log is `%LOCALAPPDATA%\\AIAnswerOverlay\\assessment_guard.log`. A busy flag with no request behind it is released after 15 seconds, and a request whose network call is still hung after 200 seconds is abandoned (its late answer is ignored and logged), so a single failure can never leave the shortcuts dead. A shortcut that Windows refuses to register is logged and skipped instead of stopping the app from starting; the 5-minute refresh retries it.
+ 
+ ## Platform Compatibility
+ 
+@@ -64,7 +64,7 @@
+ 1. Double-click `AIAnswerOverlay.exe`.
+ 2. **Without an API key (100% free local AI):** Install [Ollama](https://ollama.com), run `ollama pull gemma3:4b` once, and press **`Alt+1`** or type in **Ask AI...**.
+ 3. **Or with a Cloud API key:** Switch the dropdown to **Google Gemini** / **OpenAI**, click **⚙ Settings**, paste your key, and press **Enter**.
+-4. Focus any app with an MCQ question and press **`Alt+1`** (`Alt+7` exits the app).
++4. Focus any app with an MCQ question and press **`Alt+1`** (quit from the tray icon menu).
+ 
+ ## Running from Source
+ 
+deleted: capture_protect.py
+deleted: capture_test.py
