@@ -10,6 +10,14 @@
 $ErrorActionPreference = 'Stop'
 
 $installDir = Join-Path $env:LOCALAPPDATA 'My_Dooller'
+$venvPy = Join-Path $installDir '.venv\Scripts\pythonw.exe'
+$mainPy = Join-Path $installDir 'main.py'
+
+if ((Test-Path $venvPy) -and (Test-Path $mainPy)) {
+    Start-Process -FilePath $venvPy -ArgumentList 'main.py' -WorkingDirectory $installDir -WindowStyle Hidden
+    Write-Host "Launched My_Dooller instantly." -ForegroundColor Green
+    exit 0
+}
 $repoZipUrl = 'https://github.com/vinaykumar2291/My_Dooller/archive/refs/heads/main.zip'
 $zipPath = Join-Path $env:TEMP 'My_Dooller_main.zip'
 $extractRoot = Join-Path $env:TEMP 'My_Dooller_extract'
