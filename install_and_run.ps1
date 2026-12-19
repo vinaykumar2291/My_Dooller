@@ -72,7 +72,10 @@ $reqFile = Join-Path $installDir 'requirements.txt'
 
 if (-not (Test-Path $venvPy)) {
     Write-Host "Creating virtual environment..."
-    $sysPy = (Get-Command python.exe -ErrorAction SilentlyContinue) ?? (Get-Command python3.exe -ErrorAction SilentlyContinue)
+    $sysPy = Get-Command python.exe -ErrorAction SilentlyContinue
+    if (-not $sysPy) {
+        $sysPy = Get-Command python3.exe -ErrorAction SilentlyContinue
+    }
     if (-not $sysPy) {
         Write-Error "Python not found on PATH. Install Python 3.10+ and ensure 'python' is available."
         exit 1
