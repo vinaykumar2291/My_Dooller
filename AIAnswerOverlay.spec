@@ -5,11 +5,12 @@ Bundles the matching Anaconda Python 3.11 DLLs, VC++ runtime DLLs, and
 Library/bin dependencies (libexpat, OpenSSL, ffi, lzma, bz2, zlib, sqlite3).
 """
 
+import sys
 from pathlib import Path
 
 from PyInstaller.utils.hooks import collect_dynamic_libs, collect_submodules
 
-CONDA_ENV = Path(r"C:\Users\vinay\anaconda3\envs\action_recognition")
+CONDA_ENV = Path(sys.base_prefix)
 CONDA_DLLS = CONDA_ENV / "DLLs"
 CONDA_LIB_BIN = CONDA_ENV / "Library" / "bin"
 
@@ -57,12 +58,16 @@ for pkg in (
     "winrt.windows.media.ocr",
     "winrt.windows.storage.streams",
 ):
-    EXTRA_BINARIES.extend(collect_dynamic_libs(pkg))
+    try:
+        EXTRA_BINARIES.extend(collect_dynamic_libs(pkg))
+    except Exception:
+        pass
 
-WINRT_HIDDEN_IMPORTS = [
-    *collect_submodules("winrt"),
-    "winrt._winrt",
-]
+WINRT_HIDDEN_IMPORTS = []
+try:
+    WINRT_HIDDEN_IMPORTS = [*collect_submodules("winrt"), "winrt._winrt"]
+except Exception:
+    pass
 
 a = Analysis(
     ["main.py"],
