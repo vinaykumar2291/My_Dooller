@@ -1,108 +1,89 @@
-<# 
+<#
 .SYNOPSIS
-    Zero-install bootstrap for My_Dooller (AI Answer Overlay).
-    Downloads the latest release, sets up a local venv, installs dependencies, and launches the app.
-.DESCRIPTION
-    Installs to $env:LOCALAPPDATA\My_Dooller preserving any existing .venv and user config/resume data.
-    Re-runs safely without deleting your virtual environment or settings.
+    Fast standalone launcher for AI Answer Overlay (Windows).
+    Downloads the single pre-built AIAnswerOverlay.exe from GitHub Releases
+    (no Python, no virtual environment, no source folder needed) and launches it.
 #>
 
 $ErrorActionPreference = 'Stop'
 
-$installDir = Join-Path $env:LOCALAPPDATA 'My_Dooller'
-$venvPy = Join-Path $installDir '.venv\Scripts\pythonw.exe'
-$mainPy = Join-Path $installDir 'main.py'
+# Ensure TLS 1.2 for older Windows PowerShell 5.1 setups
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
-if ((Test-Path $venvPy) -and (Test-Path $mainPy)) {
-    Start-Process -FilePath $venvPy -ArgumentList 'main.py' -WorkingDirectory $installDir -WindowStyle Hidden
-    Write-Host "Launched My_Dooller instantly." -ForegroundColor Green
-    exit 0
-}
-$repoZipUrl = 'https://github.com/vinaykumar2291/My_Dooller/archive/refs/heads/main.zip'
-$zipPath = Join-Path $env:TEMP 'My_Dooller_main.zip'
-$extractRoot = Join-Path $env:TEMP 'My_Dooller_extract'
+$repo = 'vinaykumar2291/My_Dooller'
+$assetName = 'AIAnswerOverlay.exe'
+$releaseApiUrl = "https://api.github.com/repos/$repo/releases/latest"
+$directDownloadUrl = "https://github.com/$repo/releases/latest/download/$assetName"
 
-Write-Host "== My_Dooller Installer ==" -ForegroundColor Cyan
-Write-Host "Install directory: $installDir"
+$installDir = Join-Path $env:LOCALAPPDATA 'AIAnswerOverlay'
+$exePath = Join-Path $installDir $assetName
+$versionFile = Join-Path $installDir 'release_tag.txt'
 
-# 1) Create install directory
 if (-not (Test-Path $installDir)) {
     New-Item -ItemType Directory -Path $installDir -Force | Out-Null
-    Write-Host "Created install directory."
 }
 
-# 2) Download repo zip
-Write-Host "Downloading latest source..."
+$localTag = ''
+if (Test-Path $versionFile) {
+    $localTag = (Get-Content -Path $versionFile -Raw -ErrorAction SilentlyContinue).Trim()
+}
+
+$remoteTag = ''
+$downloadUrl = $directDownloadUrl
 try {
-    Invoke-WebRequest -Uri $repoZipUrl -OutFile $zipPath -ErrorAction Stop
+    $rel = Invoke-RestMethod -Uri $releaseApiUrl -Headers @{ 'User-Agent' = 'AIAnswerOverlay-Launcher' } -TimeoutSec 5
+    if ($rel -and $rel.tag_name) {
+        $remoteTag = [string]$rel.tag_name
+    }
+    if ($rel -and $rel.assets) {
+        $asset = $rel.assets | Where-Object { $_.name -eq $assetName } | Select-Object -First 1
+        if ($asset -and $asset.browser_download_url) {
+            $downloadUrl = [string]$asset.browser_download_url
+        }
+    }
 }
 catch {
-    Write-Error "Failed to download: $_"
-    exit 1
+    # Offline or GitHub API rate-limited: fall back to cached EXE or direct download URL.
 }
 
-# 3) Extract to temp
-if (Test-Path $extractRoot) { Remove-Item -Recurse -Force $extractRoot -ErrorAction SilentlyContinue }
-Expand-Archive -Path $zipPath -DestinationPath $extractRoot -Force
-$srcDir = Get-ChildItem $extractRoot -Directory | Select-Object -First 1
-if (-not $srcDir) {
-    Write-Error "Could not find extracted source folder."
-    exit 1
-}
-Write-Host "Extracted to: $($srcDir.FullName)"
+$needsDownload = (-not (Test-Path $exePath)) -or ($remoteTag -and $remoteTag -ne $localTag)
 
-# 4) Sync files: copy everything except .venv, .pytest_cache, __pycache__, build, dist, *.egg-info, .git
-Write-Host "Syncing project files (preserving .venv and user data)..."
-$excludePatterns = @(
-    '.venv*', '.pytest_cache', '__pycache__', 'build', 'dist', '*.egg-info', '.git',
-    '*.pyc', '*.pyo', '*.pyd', '.coverage', 'htmlcov', '.tox', '.mypy_cache',
-    'node_modules', '.vs', '*.log', '*.tmp', '*.temp'
-)
-
-$files = Get-ChildItem $srcDir.FullName -Recurse -File | Where-Object {
-    $rel = $_.FullName.Substring($srcDir.FullName.Length + 1)
-    -not ($excludePatterns | Where-Object { $rel -like $_ })
-}
-
-foreach ($file in $files) {
-    $rel = $file.FullName.Substring($srcDir.FullName.Length + 1)
-    $dest = Join-Path $installDir $rel
-    $destDir = Split-Path $dest -Parent
-    if (-not (Test-Path $destDir)) { New-Item -ItemType Directory -Path $destDir -Force | Out-Null }
-    Copy-Item $file.FullName -Destination $dest -Force -ErrorAction SilentlyContinue
-}
-Write-Host "Project files updated."
-
-# 5) Ensure .venv exists and dependencies installed
-$venvPy = Join-Path $installDir '.venv\Scripts\pythonw.exe'
-$venvPip = Join-Path $installDir '.venv\Scripts\pip.exe'
-$reqFile = Join-Path $installDir 'requirements.txt'
-
-if (-not (Test-Path $venvPy)) {
-    Write-Host "Creating virtual environment..."
-    $sysPy = Get-Command python.exe -ErrorAction SilentlyContinue
-    if (-not $sysPy) {
-        $sysPy = Get-Command python3.exe -ErrorAction SilentlyContinue
+if ($needsDownload) {
+    # If an older copy is already running, stop it before replacing the EXE.
+    $running = Get-Process -Name 'AIAnswerOverlay' -ErrorAction SilentlyContinue
+    if ($running) {
+        $running | Stop-Process -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Milliseconds 400
     }
-    if (-not $sysPy) {
-        Write-Error "Python not found on PATH. Install Python 3.10+ and ensure 'python' is available."
-        exit 1
+
+    $tmpPath = "$exePath.download"
+    Write-Host "Downloading $assetName..." -ForegroundColor Cyan
+    try {
+        $prevProgress = $ProgressPreference
+        $ProgressPreference = 'SilentlyContinue'
+        Invoke-WebRequest -Uri $downloadUrl -OutFile $tmpPath -UseBasicParsing -ErrorAction Stop
+        $ProgressPreference = $prevProgress
+
+        if (-not (Test-Path $tmpPath) -or (Get-Item $tmpPath).Length -lt 1048576) {
+            throw "Downloaded file is missing or unexpectedly small."
+        }
+        Move-Item -Path $tmpPath -Destination $exePath -Force
+        if ($remoteTag) {
+            Set-Content -Path $versionFile -Value $remoteTag -NoNewline -Encoding UTF8
+        }
+        Write-Host "Ready ($exePath)." -ForegroundColor Green
     }
-    & $sysPy.Source -m venv "$installDir\.venv"
-    Write-Host "Virtual environment created."
+    catch {
+        if (Test-Path $tmpPath) { Remove-Item -Path $tmpPath -Force -ErrorAction SilentlyContinue }
+        if (Test-Path $exePath) {
+            Write-Warning "Update check failed ($_). Launching cached version."
+        }
+        else {
+            Write-Error "Failed to download $assetName from $downloadUrl.`nMake sure a GitHub Release with '$assetName' is published on https://github.com/$repo/releases"
+            exit 1
+        }
+    }
 }
 
-if (Test-Path $reqFile) {
-    Write-Host "Installing/updating dependencies..."
-    & $venvPip install --quiet -r $reqFile
-    Write-Host "Dependencies ready."
-}
-
-# 6) Launch app silently in background
-Write-Host "Launching AI Answer Overlay..."
-$proc = Start-Process -FilePath $venvPy -ArgumentList "main.py" -WorkingDirectory $installDir -WindowStyle Hidden -PassThru
-Write-Host "Started (PID $($proc.Id)). The app runs in the system tray."
-Write-Host "Press Alt+1 to capture and solve MCQs."
-
-# Cleanup temp
-Remove-Item -Recurse -Force $zipPath, $extractRoot -ErrorAction SilentlyContinue
+Start-Process -FilePath $exePath -WorkingDirectory $installDir
+Write-Host "Launched AIAnswerOverlay." -ForegroundColor Green
